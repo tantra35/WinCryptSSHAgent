@@ -1,8 +1,9 @@
 package sshagent
 
 import (
-	"golang.org/x/crypto/ssh/agent"
 	"io"
+
+	"golang.org/x/crypto/ssh/agent"
 )
 
 type Server struct {

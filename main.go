@@ -215,31 +215,32 @@ const (
 	externalAgentOpTimeout = 5 * time.Second
 )
 
-// ensureExternalAgent verifies the external agent pipe is reachable,
-// launching the agent first when configured. The pipe is NOT held: most
-// external agents (e.g. vkey) serve one request per connection.
+// ensureExternalAgent verifies the external agent pipe exists, launching
+// the agent first when configured. The pipe is NEVER opened here: probing
+// with connect+close poisons a pipe instance of one-shot servers like vkey
+// (client vanished without a request) and the next real request hangs.
+// os.Stat detects the pipe without connecting to it.
 func ensureExternalAgent(ea config.ExternalAgent) error {
+	pipeUp := func() bool {
+		_, err := os.Stat(ea.Socket)
+		return err == nil
+	}
+	if pipeUp() {
+		return nil
+	}
+	if ea.Launch == "" {
+		return fmt.Errorf("pipe %s: not found (agent not running?)", ea.Socket)
+	}
+	if lerr := launchAgent(ea); lerr != nil {
+		return fmt.Errorf("pipe %s: launch %q: %w", ea.Socket, ea.Launch, lerr)
+	}
 	deadline := time.Now().Add(externalAgentStartTimeout)
-	launched := false
 	for {
-		f, err := os.OpenFile(ea.Socket, os.O_RDWR, os.ModeNamedPipe)
-		if err == nil {
-			f.Close()
+		if pipeUp() {
 			return nil
 		}
-		if ea.Launch == "" {
-			// no launch command: the agent is expected to be running
-			return fmt.Errorf("pipe %s: %w", ea.Socket, err)
-		}
-		if !launched {
-			if lerr := launchAgent(ea); lerr != nil {
-				return fmt.Errorf("pipe %s: launch %q: %w", ea.Socket, ea.Launch, lerr)
-			}
-			launched = true
-			continue
-		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("pipe %s: not reachable within %v after launching %q",
+			return fmt.Errorf("pipe %s: not found within %v after launching %q",
 				ea.Socket, externalAgentStartTimeout, ea.Launch)
 		}
 		time.Sleep(externalAgentPollInterval)
@@ -254,15 +255,17 @@ type pipeAgent struct {
 	socket string
 }
 
-// withConn opens a fresh connection and runs fn inside it, retrying once
-// on timeout or transport error (a fresh connection usually succeeds).
+// withConn opens a fresh connection and runs fn inside it. Max 2 attempts:
+// a wedged one-shot server (vkey) keeps the pipe instance of every timed-out
+// connection dead, so each extra retry poisons another instance and deepens
+// the wedge.
 func (p *pipeAgent) withConn(fn func(c agent.ExtendedAgent) error) error {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 2; attempt++ {
 		f, err := os.OpenFile(p.socket, os.O_RDWR, os.ModeNamedPipe)
 		if err != nil {
 			lastErr = err
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
 			continue
 		}
 		done := make(chan error, 1)
@@ -487,6 +490,20 @@ func runAgent() error {
 		ag = sshagent.NewWrappedAgent(ag, lexternalAgents)
 	}
 
+	// Key visibility filter ("Too many authentication failures" mitigation):
+	// the server serves only enabled keys, while the keys dialog keeps seeing
+	// the full list plus the filter to toggle keys on/off.
+	var kf *sshagent.KeyFilter
+	kf, err = sshagent.NewKeyFilter(sshagent.DefaultKeyFilterPath())
+	if err != nil {
+		walk.MsgBox(nil, agentTitle, err.Error(), walk.MsgBoxIconWarning)
+		kf = nil
+	}
+	servingAgent := ag
+	if kf != nil {
+		servingAgent = sshagent.NewKeyFilterAgent(ag, kf)
+	}
+
 	// systray
 	ico, _ := walk.NewIconFromResourceId(2)
 	mw, err := walk.NewMainWindow()
@@ -516,8 +533,9 @@ func runAgent() error {
 
 	ctx, cancel := context.WithCancel(context.Background()) // context
 	ctx = context.WithValue(ctx, "agent", ag)
+	ctx = context.WithValue(ctx, "keyfilter", kf)
 	ctx = context.WithValue(ctx, "hv", hvClient)
-	server := &sshagent.Server{Agent: ag}
+	server := &sshagent.Server{Agent: servingAgent}
 
 	// application
 	apps := make([]app.App, 0, len(sockets)+1)

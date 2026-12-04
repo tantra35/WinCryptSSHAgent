@@ -13,6 +13,7 @@ import (
 	"github.com/kayrus/putty"
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
+	"github.com/buptczq/WinCryptSSHAgent/sshagent"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 
@@ -66,12 +67,13 @@ func NewPuttyKey(_key *agent.Key) (*PuttyKey, error) {
 
 type PuttyKeysModel struct {
 	walk.TableModelBase
-	ag    agent.Agent
-	items []*PuttyKey
+	ag      agent.Agent
+	kf      *sshagent.KeyFilter
+	items   []*PuttyKey
 }
 
-func NewPuttyKeysModel(_ag agent.Agent) *PuttyKeysModel {
-	keysmodel := &PuttyKeysModel{ag: _ag, items: []*PuttyKey{}}
+func NewPuttyKeysModel(_ag agent.Agent, kf *sshagent.KeyFilter) *PuttyKeysModel {
+	keysmodel := &PuttyKeysModel{ag: _ag, kf: kf, items: []*PuttyKey{}}
 
 	keys, _ := _ag.List()
 	for _, lkey := range keys {
@@ -80,6 +82,9 @@ func NewPuttyKeysModel(_ag agent.Agent) *PuttyKeysModel {
 			continue
 		}
 
+		// checked = the key is currently served by the agent; unchecked
+		// keys stay visible here but are hidden from SSH clients.
+		lagentkey.checked = kf.Enabled(lkey.Blob)
 		keysmodel.items = append(keysmodel.items, lagentkey)
 	}
 
@@ -115,10 +120,10 @@ func (m *PuttyKeysModel) Checked(row int) bool {
 }
 
 // Called by the TableView when the user toggled the check box of a given row.
+// The new state is persisted immediately (KeyFilter saves its file).
 func (m *PuttyKeysModel) SetChecked(row int, checked bool) error {
 	m.items[row].checked = checked
-
-	return nil
+	return m.kf.SetEnabled(m.items[row].key.Blob, checked)
 }
 
 func getKey(keyfile string) (*agent.Key, *agent.AddedKey, error) {
@@ -151,6 +156,13 @@ func (m *PuttyKeysModel) AddItem(keyfile string) error {
 		return err
 	}
 
+	// a key added by the user is served immediately: mark it checked and
+	// clear any stale "disabled" entry from a previous session
+	item.checked = true
+	if err := m.kf.SetEnabled(sshkey.Blob, true); err != nil {
+		return err
+	}
+
 	m.items = append(m.items, item)
 	m.ag.Add(*privkey)
 	m.PublishRowsReset()
@@ -173,6 +185,10 @@ func (m *PuttyKeysModel) RemoveItem(itemIndex int) error {
 		return err
 	}
 
+	// the key is gone from the agent: drop its stale "disabled" entry too
+	// (best-effort; an orphan entry would be harmless anyway)
+	m.kf.SetEnabled(m.items[itemIndex].key.Blob, true)
+
 	m.items = append(m.items[:itemIndex], m.items[itemIndex+1:]...)
 	m.PublishRowsRemoved(itemIndex, itemIndex)
 
@@ -181,6 +197,7 @@ func (m *PuttyKeysModel) RemoveItem(itemIndex int) error {
 
 type PubKeyView struct {
 	ag           agent.Agent
+	kf           *sshagent.KeyFilter
 	prevFilePath string
 	lldldg       *walk.Dialog
 	tv           *walk.TableView
@@ -188,6 +205,9 @@ type PubKeyView struct {
 
 func (s *PubKeyView) Run(ctx context.Context, handler func(conn io.ReadWriteCloser)) error {
 	s.ag = ctx.Value("agent").(agent.Agent)
+	if kf, ok := ctx.Value("keyfilter").(*sshagent.KeyFilter); ok {
+		s.kf = kf
+	}
 	return nil
 }
 
@@ -228,7 +248,7 @@ func (s *PubKeyView) onClick() {
 	}
 
 	ico, _ := walk.NewIconFromResourceId(2)
-	keysmodel := NewPuttyKeysModel(s.ag)
+	keysmodel := NewPuttyKeysModel(s.ag, s.kf)
 	Dialog{
 		Title:      "PAgent Key List",
 		MinSize:    Size{600, 400},
@@ -241,7 +261,7 @@ func (s *PubKeyView) onClick() {
 				AssignTo:         &s.tv,
 				HeaderHidden:     true,
 				AlternatingRowBG: false,
-				CheckBoxes:       false,
+				CheckBoxes:       true,
 				ColumnsOrderable: false,
 				MultiSelection:   false,
 				Columns: []TableViewColumn{
