@@ -27,15 +27,16 @@ import (
 const agentTitle = "WinCrypt SSH Agent v1.1.9"
 
 var (
-	flagVerbose          int
-	flagInstallHVService bool
-	flagExternalAgent    []string
-	flagDisableCapi      bool
-	flagDisablePINCache  bool
-	flagAllowMultiple    bool
-	flagListSockets      bool
-	flagKeys             []string
-	rootCmd              *cobra.Command
+	flagVerbose            int
+	flagInstallHVService   bool
+	flagUninstallHVService bool
+	flagExternalAgent      []string
+	flagDisableCapi        bool
+	flagDisablePINCache    bool
+	flagAllowMultiple      bool
+	flagListSockets        bool
+	flagKeys               []string
+	rootCmd                *cobra.Command
 )
 
 const instanceMutexName = `Local\WinCryptSSHAgent.Mutex`
@@ -104,6 +105,35 @@ func installService() {
 	}
 }
 
+// uninstallService removes the Hyper-V Guest Communication Services registry
+// key created by installService (-i). Mirror of the install path: same
+// privilege handling (SeRestorePrivilege), same registry location.
+// Success is silent: the elevated copy runs with -u from the tray flow, which
+// shows its own single confirmation (vsock.go onServiceToggleClick), and a
+// bare `agent -u` from a console needs no popup at all. Duplicate MsgBoxes
+// (one from here, one from the caller) were reported as annoying.
+func uninstallService() {
+	if !utils.IsAdmin() {
+		err := utils.RunMeElevated()
+		if err != nil {
+			walk.MsgBox(nil, "Uninstall Service Error:", err.Error(), walk.MsgBoxIconError)
+		}
+		return
+	}
+
+	err := winio.RunWithPrivilege(winio.SeRestorePrivilege, func() error {
+		gcs, err := registry.OpenKey(registry.LOCAL_MACHINE, utils.HyperVServiceRegPath, registry.ALL_ACCESS)
+		if err != nil {
+			return err
+		}
+		defer gcs.Close()
+		return registry.DeleteKey(gcs, utils.HyperVServiceGUID.String())
+	})
+	if err != nil {
+		walk.MsgBox(nil, "Uninstall Service Error:", err.Error(), walk.MsgBoxIconError)
+	}
+}
+
 func initDebugLog() {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -146,6 +176,8 @@ func main() {
 	rootCmd.Flags().CountVarP(&flagVerbose, "verbose", "v", "verbosity (-vvv enables debug log)")
 	rootCmd.Flags().BoolVarP(&flagInstallHVService, "install-hv-service", "i", false,
 		"Install Hyper-V Guest Communication Services")
+	rootCmd.Flags().BoolVarP(&flagUninstallHVService, "uninstall-hv-service", "u", false,
+		"Remove Hyper-V Guest Communication Services (undo -i)")
 	rootCmd.Flags().StringArrayP("agent", "a", nil,
 		"External agent path (win named pipe only)")
 	rootCmd.Flags().BoolVar(&flagDisableCapi, "disable-capi", false, "Disable Windows Crypto API")
@@ -182,6 +214,11 @@ func runAgent() error {
 
 	if flagInstallHVService {
 		installService()
+		return nil
+	}
+
+	if flagUninstallHVService {
+		uninstallService()
 		return nil
 	}
 

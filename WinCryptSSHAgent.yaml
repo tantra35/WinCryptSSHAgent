@@ -5,11 +5,11 @@ sockets:
   notify: true
 - type: cygwin
   name: cygwin
-  path: C:\Users\rusla\.vkey\socks\vkey-cygwin.sock
+  path: C:\Users\rusla\wincrypt-cygwin.sock
   notify: true
 #- type: wsl
 #  name: wsl
-#  path: C:\Users\rusla\.vkey\socks\vkey-wsl.sock
+#  path: C:\Users\rusla\wincrypt-wsl.sock
 #  notify: true
 - type: pageant
   name: pageant

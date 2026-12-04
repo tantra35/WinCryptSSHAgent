@@ -27,20 +27,64 @@ WinCryptSSHAgent.exe [keys.ppk ...] [флаги]
 - Позиционные аргументы — пути к PuTTY `.ppk` ключам (незашифрованные; зашифрованные молча пропускаются).
 - Без конфига используется дефолтный набор из 6 сокетов (wsl, vsock, cygwin, named-pipe, pageant, xshell).
 - Дефолтный конфиг: `WinCryptSSHAgent.yaml` **рядом с exe** (не в cwd). Явно заданный `--config` обязан существовать, отсутствие дефолтного — не ошибка (fallback на дефолтные сокеты).
-- Флаги: `-v/-vvv` (verbose/debug), `-i` (установка Hyper-V сервиса), `--disable-capi`, `--disable-pin-cache`, `--allow-multiple`, `--socket type=name|path`, `--no-socket name`, `--list-sockets`.
+- Флаги: `-v/-vvv` (verbose/debug), `-i` (установка Hyper-V сервиса), `-u` (удаление Hyper-V сервиса, undo для `-i`; после удаления нужен рестарт агента), `--disable-capi`, `--disable-pin-cache`, `--allow-multiple`, `--socket type=name|path`, `--no-socket name`, `--list-sockets`.
 - Single-instance: Windows mutex `Local\WinCryptSSHAgent.Mutex`; второй экземпляр показывает MsgBox и завершается. `--allow-multiple` снимает запрет.
 
 ## Архитектура
 
 - `main.go` — CLI (cobra), сборка приложений из конфига, systray, `acquireInstanceMutex`.
 - `config/` — viper-конфиг: модель `Socket{type,name,path,keys,notify}`, 6 типов сокетов (`named-pipe`, `pageant`, `cygwin`, `wsl`, `xshell`, `vsock`), `Resolve()` (merge CLI-флагов поверх файла), `DefaultSockets()`.
-- `app/` — реализации транспортов; единый интерфейс `app.App{Name, Run, Menu}`, фабрика `NewSocket`. Shutdown-паттерн везде одинаковый: горутина `l.Close()` по `ctx.Done()` + `errors.Is(err, net.ErrClosed)` → `wg.Wait()`. В pipe.go дополнительно проверяется `winio.ErrPipeListenerClosed`.
+- `app/` — реализации транспортов; единый интерфейс `app.App{Name, Run, Menu}`, фабрика `NewSocket`. Shutdown-паттерн везде одинаковый: горутина `l.Close()` по `ctx.Done()` + `errors.Is(err, net.ErrClosed)` → `wg.Wait()`. В pipe.go дополнительно проверяется `winio.ErrPipeListenerClosed`. Нюанс hvsock (`app/vsock.go`): закрытие `HvsockListener` прерывает AcceptEx с `winio.ErrFileClosed` («file has already been closed»), завёрнутым в `net.OpError` — `net.ErrClosed` НЕ матчится, проверять `errors.Is(err, winio.ErrFileClosed)`, иначе выход агента показывает ложный MsgBox «vsock Error».
 - `sshagent/` — бэкенды ключей: `CAPIAgent` (Windows Certificate Store / смарт-карты), `KeyRingAgent` (ppk в памяти), `HVAgent` (Hyper-V), `WrappedAgent` (композиция: Sign/SignWithFlags пробует всех по очереди).
 - `utils/` — утилиты (уведомления, pageant-протокол, WSL2, hyper-v, окно/clipboard).
 
 `agent.Agent.Sign(key ssh.PublicKey, data []byte)`: `key` — публичный ключ-селектор (клиент выбирает из списка `List()`), реализация ищет соответствующий приватный и подписывает `data`.
 
 ## Грабли (важно!)
+
+### WSL: сокет `wsl` не работает из WSL2 — это норма, использовать `vsock`
+
+WSL2 **не поддерживает** connect() к Windows AF_UNIX-сокету через drvfs (`/mnt/c/...`):
+файл-сокет виден, но connect даёт `ECONNREFUSED` немедленно (Windows-сторона при этом
+жива). Это ограничение WSL2 (открытый feature request microsoft/WSL#5961, вечный,
+state open с 2020). WSL1 — умеет. Не тратить время на «починку» wsl-сокета для WSL2.
+
+Проверка, какая сторона сломана (проверенная методика, окт 2026):
+1. Dial сокета с Windows-стороны (Go `net.Dial("unix", ...)`) — если OK, слушатель жив.
+2. `ssh-add -l` из WSL c `SSH_AUTH_SOCK=/mnt/c/...` — ECONNREFUSED = ожидаемо для WSL2.
+3. TCP WSL→Windows: 127.0.0.1 из WSL2 не маршрутится на хост (refused), а IP шлюза
+   по умолчанию (`ip route show default`, напр. 172.20.224.1) — работает (listener
+   должен слушать 0.0.0.0).
+
+Правильный транспорт для WSL2 — **vsock** (`app/vsock.go`): агент слушает hvsock
+wildcard (VMID=0, ServiceID из `winio.VsockServiceID(0x22223333)`), WSL-гость коннектится
+`socket(AF_VSOCK).connect((2, 0x22223333))` (CID хоста = 2). Требования:
+- ключ реестра `HKLM\...\GuestCommunicationServices\22223333-facb-11e6-bd58-64006a7986d3`
+  (ставится флагом `-i` или пунктом трэя при отсутствии сервиса). `VSock.Run()`
+  опрашивает ключ раз в 15с и поднимает слушатель сам, КАК ТОЛЬКО ключ появился —
+  рестарт агента после установки не нужен (окт 2026);
+- раньше выходил молча (return nil), и vsock не слушался до рестарта агента —
+  диагноз при старом поведении: пробный `winio.ListenHvsock` тем же GUID извне;
+  «bind OK» = агент НЕ слушает; «bind FAIL: Only one usage...» = агент слушает, всё ок;
+- деинсталляция симметрична инсталляции: флаг `-u`/`--uninstall-hv-service` (main.go,
+  `uninstallService`) и пункт трэя «Uninstall/Install WSL2 / vsock Service» — один
+  пункт, действие решается по текущему состоянию ключа В МОМЕНТ КЛИКА: сервис есть →
+  подтверждение + `-u`, сервиса нет → предложение установки + `-i` (self-elevation).
+  Confirm об успехе — ОДИН (в vsock.go); `uninstallService` в main.go при успехе молчит,
+  иначе трэй-флоу давал два MsgBox подряд.
+- подпись пункта в трэе живая: watcher-горутина раз в 5с перепроверяет ключ и приводит
+  пункты в соответствие состоянию: сервис ЕСТЬ → «Show WSL2/vsock Settings», «Check …
+  Status», «Uninstall …»; сервиса НЕТ → остаются ТОЛЬКО «Install WSL2/vsock Service»
+  (Show/Check скрываются через `Action.SetVisible`). walk прокидывает SetText/SetVisible
+  в `SetMenuItemInfo`. После деинсталляции слушатель останавливается НЕМЕДЛЕННО:
+  `stopServing()` закрывает stop-канал → `serveHvsock` выходит → poll-цикл `Run()`
+  перезапустит слушатель, когда сервис снова появится. Поллинг (15с) — страховка для
+  install/uninstall из CLI, трэй-путь останавливает сразу же.
+- socat в Ubuntu WSL по умолчанию нет (и `sudo -n` без пароля нет). PYTHON-ФОЛБЭК
+  УБРАН (решение юзера, окт 2026): скрипт из «Show Settings» требует socat как
+  единственный вариант; при неудаче печатает внятную ошибку с рецептом
+  (`sudo apt install socat`) и путём до лога `/tmp/wincrypt-relay.log`. У юзера
+  socat поставлен и проверен end-to-end.
 
 ### cobra mousetrap — «процесс умирает через ровно 5 секунд» (уже исправлено, не рецидивировать)
 
