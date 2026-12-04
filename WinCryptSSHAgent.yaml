@@ -23,3 +23,13 @@ sockets:
   name: vsock
   path: none
   notify: true
+
+# Внешние ssh-агенты, форвардятся вместе с встроенными ключами.
+# socket — win named pipe, который агент предоставляет; launch — команда
+# запуска, выполняется если pipe ещё не доступен (может быть пустым:
+# агент должен быть уже запущен). Дубликат socket из CLI -a заменяет
+# запись (формат CLI: launch|socket).
+#agents:
+#- name: myagent
+#  launch: C:\Tools\myagent.exe --pipe
+#  socket: \\.\pipe\myagent

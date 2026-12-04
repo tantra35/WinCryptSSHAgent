@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/buptczq/WinCryptSSHAgent/capi"
 
@@ -19,6 +22,7 @@ import (
 	"github.com/kayrus/putty"
 	"github.com/lxn/walk"
 	"github.com/spf13/cobra"
+	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -30,7 +34,6 @@ var (
 	flagVerbose            int
 	flagInstallHVService   bool
 	flagUninstallHVService bool
-	flagExternalAgent      []string
 	flagDisableCapi        bool
 	flagDisablePINCache    bool
 	flagAllowMultiple      bool
@@ -179,7 +182,7 @@ func main() {
 	rootCmd.Flags().BoolVarP(&flagUninstallHVService, "uninstall-hv-service", "u", false,
 		"Remove Hyper-V Guest Communication Services (undo -i)")
 	rootCmd.Flags().StringArrayP("agent", "a", nil,
-		"External agent path (win named pipe only)")
+		"external agent: launch|pipe (launch optional; bare pipe = agent already running; repeatable)")
 	rootCmd.Flags().BoolVar(&flagDisableCapi, "disable-capi", false, "Disable Windows Crypto API")
 	rootCmd.Flags().BoolVar(&flagDisablePINCache, "disable-pin-cache", false,
 		"Clear the Smart Card PIN Cache after each operation")
@@ -202,6 +205,184 @@ func main() {
 // already printed its output and the agent must not start.
 var errExitSilently = fmt.Errorf("exit silently")
 
+const (
+	externalAgentStartTimeout = 10 * time.Second
+	externalAgentPollInterval = 300 * time.Millisecond
+	// CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS: the child must survive
+	// the agent exit and not flash a console window.
+	procCreateDetached = 0x00000008 | 0x00000200
+	// single request/response roundtrip budget
+	externalAgentOpTimeout = 5 * time.Second
+)
+
+// ensureExternalAgent verifies the external agent pipe is reachable,
+// launching the agent first when configured. The pipe is NOT held: most
+// external agents (e.g. vkey) serve one request per connection.
+func ensureExternalAgent(ea config.ExternalAgent) error {
+	deadline := time.Now().Add(externalAgentStartTimeout)
+	launched := false
+	for {
+		f, err := os.OpenFile(ea.Socket, os.O_RDWR, os.ModeNamedPipe)
+		if err == nil {
+			f.Close()
+			return nil
+		}
+		if ea.Launch == "" {
+			// no launch command: the agent is expected to be running
+			return fmt.Errorf("pipe %s: %w", ea.Socket, err)
+		}
+		if !launched {
+			if lerr := launchAgent(ea); lerr != nil {
+				return fmt.Errorf("pipe %s: launch %q: %w", ea.Socket, ea.Launch, lerr)
+			}
+			launched = true
+			continue
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("pipe %s: not reachable within %v after launching %q",
+				ea.Socket, externalAgentStartTimeout, ea.Launch)
+		}
+		time.Sleep(externalAgentPollInterval)
+	}
+}
+
+// pipeAgent forwards every request over a FRESH pipe connection: external
+// agents like vkey serve exactly one request per connection and hang on
+// reuse. Each operation has a deadline; a hung connection is closed and
+// retried on a new one.
+type pipeAgent struct {
+	socket string
+}
+
+// withConn opens a fresh connection and runs fn inside it, retrying once
+// on timeout or transport error (a fresh connection usually succeeds).
+func (p *pipeAgent) withConn(fn func(c agent.ExtendedAgent) error) error {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		f, err := os.OpenFile(p.socket, os.O_RDWR, os.ModeNamedPipe)
+		if err != nil {
+			lastErr = err
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		done := make(chan error, 1)
+		go func() {
+			defer f.Close()
+			done <- fn(agent.NewClient(f).(agent.ExtendedAgent))
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				return nil
+			}
+			lastErr = err
+		case <-time.After(externalAgentOpTimeout):
+			f.Close() // unblocks the goroutine, kills the hung connection
+			lastErr = fmt.Errorf("no response within %v", externalAgentOpTimeout)
+		}
+	}
+	return lastErr
+}
+
+func (p *pipeAgent) List() ([]*agent.Key, error) {
+	var keys []*agent.Key
+	err := p.withConn(func(c agent.ExtendedAgent) error {
+		var e error
+		keys, e = c.List()
+		return e
+	})
+	return keys, err
+}
+
+func (p *pipeAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
+	return p.SignWithFlags(key, data, 0)
+}
+
+func (p *pipeAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
+	var sig *ssh.Signature
+	err := p.withConn(func(c agent.ExtendedAgent) error {
+		var e error
+		sig, e = c.SignWithFlags(key, data, flags)
+		return e
+	})
+	return sig, err
+}
+
+func (p *pipeAgent) Signers() ([]ssh.Signer, error) {
+	var signers []ssh.Signer
+	err := p.withConn(func(c agent.ExtendedAgent) error {
+		var e error
+		signers, e = c.Signers()
+		return e
+	})
+	return signers, err
+}
+
+func (p *pipeAgent) Add(k agent.AddedKey) error {
+	return p.withConn(func(c agent.ExtendedAgent) error { return c.Add(k) })
+}
+
+func (p *pipeAgent) Remove(key ssh.PublicKey) error {
+	return p.withConn(func(c agent.ExtendedAgent) error { return c.Remove(key) })
+}
+
+func (p *pipeAgent) RemoveAll() error {
+	return p.withConn(func(c agent.ExtendedAgent) error { return c.RemoveAll() })
+}
+
+func (p *pipeAgent) Lock(passphrase []byte) error {
+	return p.withConn(func(c agent.ExtendedAgent) error { return c.Lock(passphrase) })
+}
+
+func (p *pipeAgent) Unlock(passphrase []byte) error {
+	return p.withConn(func(c agent.ExtendedAgent) error { return c.Unlock(passphrase) })
+}
+
+func (p *pipeAgent) Extension(extensionType string, contents []byte) ([]byte, error) {
+	var out []byte
+	err := p.withConn(func(c agent.ExtendedAgent) error {
+		var e error
+		out, e = c.Extension(extensionType, contents)
+		return e
+	})
+	return out, err
+}
+
+// launchAgent starts the external agent detached from this process
+// (no console window, survives our exit, no handle inheritance).
+func launchAgent(ea config.ExternalAgent) error {
+	argv, err := splitCommandLine(ea.Launch)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: procCreateDetached,
+	}
+	return cmd.Start()
+}
+
+// splitCommandLine splits a Windows command line into argv using the
+// OS rules (CommandLineToArgvW), so quoted paths with spaces work.
+func splitCommandLine(line string) ([]string, error) {
+	ptr, err := windows.UTF16PtrFromString(line)
+	if err != nil {
+		return nil, err
+	}
+	var argc int32
+	argvRaw, err := windows.CommandLineToArgv(ptr, &argc)
+	if err != nil || argc == 0 {
+		return nil, fmt.Errorf("can't parse command line %q: %w", line, err)
+	}
+	defer windows.LocalFree(windows.Handle(unsafe.Pointer(argvRaw)))
+	argv := make([]string, 0, argc)
+	for _, p := range argvRaw[:argc] {
+		argv = append(argv, windows.UTF16ToString(p[:]))
+	}
+	return argv, nil
+}
+
 func runAgent() error {
 	switch flagVerbose {
 	case 3:
@@ -222,23 +403,25 @@ func runAgent() error {
 		return nil
 	}
 
-	// sockets: config file + CLI overrides
+	// sockets + external agents: config file + CLI overrides
 	configPath, _ := rootCmd.Flags().GetString("config")
 	socketFlags, _ := rootCmd.Flags().GetStringArray("socket")
 	noSocketFlags, _ := rootCmd.Flags().GetStringArray("no-socket")
-	sockets, err := config.Resolve(configPath, socketFlags, noSocketFlags)
+	agentFlags, _ := rootCmd.Flags().GetStringArray("agent")
+	sockets, agents, err := config.Resolve(configPath, socketFlags, noSocketFlags, agentFlags)
 	if err != nil {
 		walk.MsgBox(nil, agentTitle, err.Error(), walk.MsgBoxIconError)
 		return errExitSilently
 	}
 	if os.Getenv("WCSA_DEBUG") == "1" || flagVerbose >= 2 {
 		lf, _ := os.OpenFile("wcsa-resolved.log", os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0664)
-		fmt.Fprintf(lf, "raw flags: config=%q sockets=%q no-sockets=%q\n", configPath, socketFlags, noSocketFlags)
+		fmt.Fprintf(lf, "raw flags: config=%q sockets=%q no-sockets=%q agents=%q\n", configPath, socketFlags, noSocketFlags, agentFlags)
 		fmt.Fprint(lf, config.FormatSockets(sockets))
+		fmt.Fprint(lf, config.FormatAgents(agents))
 		lf.Close()
 	}
 	if flagListSockets {
-		walk.MsgBox(nil, agentTitle, config.FormatSockets(sockets), walk.MsgBoxIconInformation)
+		walk.MsgBox(nil, agentTitle, config.FormatSockets(sockets)+config.FormatAgents(agents), walk.MsgBoxIconInformation)
 		return errExitSilently
 	}
 
@@ -290,15 +473,14 @@ func runAgent() error {
 		ag.Add(agent.AddedKey{PrivateKey: privkey, Comment: puttyKey.Comment})
 	}
 
-	lexternalAgents := make([]agent.Agent, 0)
-	for _, lexternalAgentPath := range flagExternalAgent {
-		lpipe, lerr := os.OpenFile(lexternalAgentPath, os.O_RDWR, os.ModeNamedPipe)
-		if lerr != nil {
-			walk.MsgBox(nil, "Can't open pipe to external agent", err.Error(), walk.MsgBoxIconError)
-			log.Fatal(lerr)
+	lexternalAgents := make([]agent.Agent, 0, len(agents))
+	for _, ea := range agents {
+		if lerr := ensureExternalAgent(ea); lerr != nil {
+			walk.MsgBox(nil, "External agent: "+ea.DisplayName(), lerr.Error(), walk.MsgBoxIconWarning)
+			continue
 		}
 
-		lexternalAgents = append(lexternalAgents, agent.NewClient(lpipe))
+		lexternalAgents = append(lexternalAgents, &pipeAgent{socket: ea.Socket})
 	}
 
 	if len(lexternalAgents) > 0 {

@@ -21,10 +21,16 @@ func NewWrappedAgent(defaultAgent agent.Agent, others []agent.Agent) *WrappedAge
 func (a *WrappedAgent) List() ([]*agent.Key, error) {
 	allKeys := make([]*agent.Key, 0)
 
-	for _, agent := range a.agents {
+	for i, agent := range a.agents {
 		keys, err := agent.List()
 		if err != nil {
-			return nil, err
+			if i == 0 {
+				// the built-in keyring failing is a real error
+				return nil, err
+			}
+			// external agents are best-effort: one being down must not
+			// break the whole listing
+			continue
 		}
 
 		allKeys = append(allKeys, keys...)

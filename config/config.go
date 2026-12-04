@@ -24,6 +24,27 @@ func (s Socket) NotifyOn() bool {
 
 type Config struct {
 	Sockets []Socket `mapstructure:"sockets"`
+	// Agents lists external ssh-agents to forward to, same as the
+	// -a/--agent CLI flag.
+	Agents []ExternalAgent `mapstructure:"agents"`
+}
+
+// ExternalAgent describes an external ssh-agent to forward to.
+// Socket is the win named pipe it serves; Launch is an optional command
+// to start the agent when the pipe is not reachable yet (empty = the
+// agent is expected to be already running).
+type ExternalAgent struct {
+	Name   string `mapstructure:"name"`
+	Launch string `mapstructure:"launch"`
+	Socket string `mapstructure:"socket"`
+}
+
+// DisplayName returns the configured name or falls back to the socket path.
+func (a ExternalAgent) DisplayName() string {
+	if a.Name != "" {
+		return a.Name
+	}
+	return a.Socket
 }
 
 // known socket transport types
@@ -190,6 +211,70 @@ func validate(sc Socket, src string) error {
 		}
 	}
 	return nil
+}
+
+// ParseAgentFlag parses a -a/--agent CLI entry.
+//
+// Preferred form: launch|socket (the pipe is an explicit, unambiguous
+// separator — the launch path and the socket path are both full of
+// colons: C:\..., \\.\pipe\...).
+//
+// launch may be empty (|socket): the external agent is expected to be
+// already running. A bare string without "|" is back-compat: socket
+// only, no launch.
+func ParseAgentFlag(s string) (ExternalAgent, error) {
+	launch, socket, found := strings.Cut(s, "|")
+	if !found {
+		launch, socket = "", s
+	}
+	ag := ExternalAgent{
+		Launch: strings.TrimSpace(launch),
+		Socket: strings.TrimSpace(socket),
+	}
+	if ag.Socket == "" {
+		return ExternalAgent{}, fmt.Errorf("--agent %q: empty socket path (expected launch|socket)", s)
+	}
+	return ag, nil
+}
+
+// MergeAgents combines external agents from config.yaml and the
+// -a/--agent CLI flag: config entries keep their order, a CLI entry with
+// the same socket replaces it, other CLI entries are appended. Blanks
+// and duplicate sockets are dropped.
+func MergeAgents(fromConfig, fromCLI []ExternalAgent) []ExternalAgent {
+	out := make([]ExternalAgent, 0, len(fromConfig)+len(fromCLI))
+	for _, a := range fromConfig {
+		if a.Socket == "" {
+			continue
+		}
+		out = append(out, a)
+	}
+	for _, a := range fromCLI {
+		if a.Socket == "" {
+			continue
+		}
+		replaced := false
+		for i := range out {
+			if out[i].Socket == a.Socket {
+				out[i] = a
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// FormatAgents renders the resolved external agent list as TSV text.
+func FormatAgents(agents []ExternalAgent) string {
+	out := "name	launch	socket\n"
+	for _, a := range agents {
+		out += fmt.Sprintf("%s	%s	%s\n", a.DisplayName(), a.Launch, a.Socket)
+	}
+	return out
 }
 
 func knownTypesSlice() []string {
